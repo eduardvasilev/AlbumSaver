@@ -236,21 +236,38 @@ namespace YTMusicDownloader.WebApi.Controllers
                 return Ok();
             }
 
-            var inputText = update?.Message?.Text ?? update?.CallbackQuery?.Data;
+            const long feedbackChatId = -911492578;
             const string feedbackText = "Please describe your idea or issue.";
+            const string feedbackUserIdPrefix = "Feedback user id: ";
+            var message = update?.Message ?? update?.ChannelPost;
+            var inputText = message?.Text ?? update?.CallbackQuery?.Data;
+
+            if (message?.Chat.Id == feedbackChatId && message.ReplyToMessage?.Text is { } repliedFeedback &&
+                message.Text != null && repliedFeedback.StartsWith(feedbackUserIdPrefix, StringComparison.Ordinal))
+            {
+                var userIdLine = repliedFeedback.Split('\n')[0][feedbackUserIdPrefix.Length..].Trim();
+                if (long.TryParse(userIdLine, out var userId))
+                {
+                    await _botService.Client.SendTextMessageAsync(new ChatId(userId), message.Text, cancellationToken: cancellationToken);
+                }
+
+                return Ok();
+            }
+
             if (inputText?.StartsWith("/feedback") == true)
             {
-
-                await _botService.Client.SendTextMessageAsync(update?.Message?.Chat.Id ?? update.CallbackQuery?.Message.Chat.Id, feedbackText, replyMarkup:
+                await _botService.Client.SendTextMessageAsync(message?.Chat.Id ?? update.CallbackQuery.Message.Chat.Id, feedbackText, replyMarkup:
                     new ForceReplyMarkup(), cancellationToken: cancellationToken);
                 return Ok();
             }
 
-            if (update?.Message?.ReplyToMessage != null && update?.Message?.ReplyToMessage.Text == feedbackText && update?.Message?.Text != null)
+            if (message?.ReplyToMessage?.Text == feedbackText && message.Text != null)
             {
-                await _botService.Client.SendTextMessageAsync(-911492578, $"Feedback from @{update?.Message?.Chat.Username}: \n\r{update?.Message?.Text}", cancellationToken: cancellationToken);
+                await _botService.Client.SendTextMessageAsync(feedbackChatId,
+                    $"{feedbackUserIdPrefix}{message.Chat.Id}\nFeedback from @{message.Chat.Username}: \n\r{message.Text}", cancellationToken: cancellationToken);
                 return Ok();
             }
+
 
             //call and forget
             return Ok();
