@@ -133,7 +133,6 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
         {
             await _botService.Client.SendAudioAsync(chatId, InputFile.FromFileId(fileId),
                 cancellationToken: CancellationToken.None,
-
                 duration: duration,
                 title: title,
                 performer: performer,
@@ -181,11 +180,14 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
             if (memoryStream == null)
                 return false;
 
-            var sentAudio = await _botService.Client.SendAudioAsync(chatId, new InputFileStream(memoryStream, track.Title + ".mp3"),
+            var sentAudio = await _botService.Client.SendAudioAsync(chatId,
+                new InputFileStream(memoryStream, track.Title + ".m4a"),
                 cancellationToken: CancellationToken.None,
-
-                duration: (track.Duration.HasValue ? (int?)track.Duration.Value.TotalSeconds : null),
-                parseMode: ParseMode.Html, thumbnail: thump, title: track.Title, disableNotification: true,
+                duration: track.Duration.HasValue ? (int?)track.Duration.Value.TotalSeconds : null,
+                parseMode: ParseMode.Html,
+                thumbnail: thump,
+                title: track.Title,
+                disableNotification: true,
                 performer: track.Author,
                 protectContent: false);
 
@@ -214,23 +216,24 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
                 return true;
             }
 
-            var metadata = await GetVideoMetadataAsync(track);
-            if (metadata == null)
-                return false;
-
             using var memoryStream = await DownloadAudioAsync(track);
-
             if (memoryStream == null)
                 return false;
 
-            var sentAudio = await _botService.Client.SendAudioAsync(chatId,
-                new InputFileStream(memoryStream, metadata["title"].ToString() + ".mp3"),
-                cancellationToken: CancellationToken.None,
-                duration: int.Parse(metadata["duration"].ToString()),
+            var metadata = await GetVideoMetadataAsync(track);
+            var title = metadata?["title"]?.ToString() ?? "audio";
+            var artist = metadata?["artist"]?.ToString();
+            var duration = metadata != null && int.TryParse(metadata["duration"]?.ToString(), out var seconds)
+                ? seconds
+                : (int?)null;
 
-                parseMode: ParseMode.Html, thumbnail: new InputFileUrl(metadata["thumbnail"].ToString()),
-                title: metadata["title"].ToString(), disableNotification: true,
-                performer: metadata["artist"].ToString());
+            var sentAudio = await _botService.Client.SendAudioAsync(chatId,
+                new InputFileStream(memoryStream, title + ".m4a"),
+                cancellationToken: CancellationToken.None,
+                duration: duration,
+                title: title,
+                disableNotification: true,
+                performer: artist);
             await SaveFileIdAsync(track, sentAudio.Audio.FileId);
             return true;
         }
@@ -286,42 +289,36 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
 
     private async Task<MemoryStream?> DownloadAudioAsync(string videoUrl)
     {
-        var tempDirectory = Directory.CreateTempSubdirectory("yt-dlp-");
-        var outputTemplate = Path.Combine(tempDirectory.FullName, "audio.%(ext)s");
-        var outputPath = Path.Combine(tempDirectory.FullName, "audio.mp3");
-
-        try
+        var psi = new ProcessStartInfo
         {
-            var psi = new ProcessStartInfo
-            {
-                FileName = "yt-dlp",
-                Arguments =
-                    $"--extract-audio --audio-format mp3 " +
-                    $"--buffer-size 16K " +
-                    $"-o \"{outputTemplate}\" --quiet --no-warnings --no-playlist \"{videoUrl}\"",
-                RedirectStandardError = true,
-                UseShellExecute = false
-            };
+            FileName = "yt-dlp",
+            Arguments =
+                $"-f bestaudio[ext=m4a]/bestaudio[acodec^=mp4a] --buffer-size 16K " +
+                $"-o - --quiet --no-warnings --no-playlist \"{videoUrl}\"",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
 
-            using var process = new Process { StartInfo = psi };
-            process.Start();
+        using var process = new Process { StartInfo = psi };
+        process.Start();
 
-            var error = await process.StandardError.ReadToEndAsync();
-            await process.WaitForExitAsync();
+        var stream = new MemoryStream();
+        var errorTask = process.StandardError.ReadToEndAsync();
+        await process.StandardOutput.BaseStream.CopyToAsync(stream);
+        await process.WaitForExitAsync();
+        var error = await errorTask;
 
-            if (process.ExitCode != 0)
-                throw new Exception($"yt-dlp docker failed: {error}");
-
-            if (!System.IO.File.Exists(outputPath))
-                return null;
-
-            return new MemoryStream(await System.IO.File.ReadAllBytesAsync(outputPath));
-        }
-        finally
+        if (process.ExitCode != 0)
         {
-            tempDirectory.Delete(recursive: true);
+            stream.Dispose();
+            throw new Exception($"yt-dlp docker failed: {error}");
         }
+
+        stream.Position = 0;
+        return stream.Length > 0 ? stream : null;
     }
+
 
 
     /// <summary>
