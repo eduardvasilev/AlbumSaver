@@ -286,40 +286,43 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
 
     private async Task<MemoryStream?> DownloadAudioAsync(string videoUrl)
     {
+        var tempDirectory = Directory.CreateTempSubdirectory("yt-dlp-");
+        var outputTemplate = Path.Combine(tempDirectory.FullName, "audio.%(ext)s");
+        var outputPath = Path.Combine(tempDirectory.FullName, "audio.mp3");
 
-        var psi = new ProcessStartInfo
+        try
         {
-            FileName = "yt-dlp",
-            Arguments =
-                $"--extract-audio --audio-format mp3 " +
-                $"--buffer-size 16K " +
-                $"-o - --quiet --no-warnings --no-playlist \"{videoUrl}\"",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
+            var psi = new ProcessStartInfo
+            {
+                FileName = "yt-dlp",
+                Arguments =
+                    $"--extract-audio --audio-format mp3 " +
+                    $"--buffer-size 16K " +
+                    $"-o \"{outputTemplate}\" --quiet --no-warnings --no-playlist \"{videoUrl}\"",
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
 
-        using var process = new Process { StartInfo = psi };
+            using var process = new Process { StartInfo = psi };
+            process.Start();
 
-        process.Start();
+            var error = await process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
 
-        var stream = new MemoryStream();
-        var errorTask = process.StandardError.ReadToEndAsync();
+            if (process.ExitCode != 0)
+                throw new Exception($"yt-dlp docker failed: {error}");
 
-        await process.StandardOutput.BaseStream.CopyToAsync(stream);
-        await process.WaitForExitAsync();
-        string error = await errorTask;
+            if (!System.IO.File.Exists(outputPath))
+                return null;
 
-
-        if (process.ExitCode != 0)
-        {
-            stream.Dispose();
-            throw new Exception($"yt-dlp docker failed: {error}");
+            return new MemoryStream(await System.IO.File.ReadAllBytesAsync(outputPath));
         }
-
-        stream.Position = 0;
-        return stream.Length > 0 ? stream : null;
+        finally
+        {
+            tempDirectory.Delete(recursive: true);
+        }
     }
+
 
     /// <summary>
     /// Gets metadata for the specified video URL by invoking the external yt-dlp process,
