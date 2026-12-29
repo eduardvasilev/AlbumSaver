@@ -8,13 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <None Remove="cookies.txt" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <EmbeddedResource Include="cookies.txt">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </EmbeddedResource>
+    <InternalsVisibleTo Include="YTMusicDownloader.Tests" />
   </ItemGroup>
 
   <ItemGroup>
