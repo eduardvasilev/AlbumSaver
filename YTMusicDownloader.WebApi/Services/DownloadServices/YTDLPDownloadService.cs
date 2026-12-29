@@ -1,7 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
+using YTMusicDownloader.WebApi.Services.DownloadServices;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -19,7 +18,7 @@ using Video = YoutubeExplode.Videos.Video;
 namespace YTMusicDownloader.WebApi.Services;
 
 public class YTDLPDownloadService(IBotService botService, ITrackClient trackClient,
-    IPaymentService paymentService) : IDownloadService
+    IPaymentService paymentService, IYtDlpRunner runner) : IDownloadService
 {
     private readonly IBotService _botService = botService;
     private readonly ITrackClient _trackClient = trackClient;
@@ -52,7 +51,7 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
 
     public async Task SendTrackAsync(DownloadRequest model, CancellationToken cancellationToken)
     {
-        await TrySendTrackYtDlp(model.UserId, model.YouTubeMusicPlaylistUrl);
+        await TrySendTrackYtDlp(model.UserId, model.YouTubeMusicPlaylistUrl, cancellationToken);
     }
 
     public async Task SendTracksSetAsync(DownloadSetRequest request, CancellationToken cancellationToken)
@@ -78,8 +77,9 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
     {
         try
         {
-            var memoryStream = await DownloadAudioAsync(track.Url);
-
+            using var memoryStream = await runner.RunAsync(YtDlpOperation.Audio, track.Url, cancellationToken);
+            if (memoryStream.Length == 0)
+                return false;
 
             var sendAudioAsync = await _botService.Client.SendAudioAsync(chatId, new InputFileStream(memoryStream, track.Title + ".mp3"),
                 cancellationToken: CancellationToken.None,
@@ -92,21 +92,23 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
             return true;
         }
 
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             return false;
         }
 
     }
 
-    private async Task<bool> TrySendTrackYtDlp(long chatId, string track)
+    private async Task<bool> TrySendTrackYtDlp(long chatId, string track, CancellationToken cancellationToken)
     {
         try
         {
-            var metadata = await GetVideoMetadataAsync(track);
+            var metadata = await GetVideoMetadataAsync(track, cancellationToken);
 
-            using (var memoryStream = await DownloadAudioAsync(track))
+            using (var memoryStream = await runner.RunAsync(YtDlpOperation.Audio, track, cancellationToken))
             {
+                if (memoryStream.Length == 0)
+                    return false;
 
                 var sendAudioAsync = await _botService.Client.SendAudioAsync(chatId,
                     new InputFileStream(memoryStream, metadata["title"].ToString() + ".mp3"),
@@ -118,42 +120,18 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
                 return true;
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             return false;
         }
     }
 
-    private async Task<List<string>> GetPlaylistVideoUrlsAsync(string playlistUrl)
+    private async Task<List<string>> GetPlaylistVideoUrlsAsync(string playlistUrl, CancellationToken cancellationToken)
     {
-        var psi = new ProcessStartInfo
-        {
-            FileName = "yt-dlp",
-            Arguments =
-                $"--flat-playlist -J --no-warnings \"{playlistUrl}\"",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-
-        using var process = Process.Start(psi);
-
-        if (process == null)
-            return null;
-
-        string json = await process.StandardOutput.ReadToEndAsync();
-        string error = await process.StandardError.ReadToEndAsync();
-
-        await process.WaitForExitAsync();
-
-        if (process.ExitCode != 0)
-            throw new Exception($"yt-dlp docker failed: {error}");
-
-        using var doc = JsonDocument.Parse(json);
-        var entries = doc.RootElement.GetProperty("entries");
-
+        using var output = await runner.RunAsync(YtDlpOperation.Playlist, playlistUrl, cancellationToken);
+        using var doc = await JsonDocument.ParseAsync(output, cancellationToken: cancellationToken);
         var urls = new List<string>();
-        foreach (var entry in entries.EnumerateArray())
+        foreach (var entry in doc.RootElement.GetProperty("entries").EnumerateArray())
         {
             if (entry.TryGetProperty("url", out var id))
                 urls.Add(id.GetString());
@@ -162,80 +140,11 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
         return urls;
     }
 
-
-    private async Task<MemoryStream?> DownloadAudioAsync(string videoUrl)
+    public async Task<Dictionary<string, object>?> GetVideoMetadataAsync(string url,
+        CancellationToken cancellationToken = default)
     {
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = "yt-dlp",
-            Arguments =
-                $"--extract-audio --audio-format mp3 " +
-                $"--buffer-size 16K " +
-                $"-o - --quiet --no-warnings --no-playlist \"{videoUrl}\"",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-
-        using var process = new Process { StartInfo = psi };
-
-        process.Start();
-
-        var stream = new MemoryStream();
-
-        await process.StandardOutput.BaseStream.CopyToAsync(stream);
-        string error = await process.StandardError.ReadToEndAsync();
-
-        await process.WaitForExitAsync();
-
-        if (process.ExitCode != 0)
-        {
-            stream.Dispose();
-            throw new Exception($"yt-dlp docker failed: {error}");
-        }
-
-        stream.Position = 0;
-        return stream.Length > 0 ? stream : null;
+        using var output = await runner.RunAsync(YtDlpOperation.Metadata, url, cancellationToken);
+        return await JsonSerializer.DeserializeAsync<Dictionary<string, object>>(output,
+            cancellationToken: cancellationToken);
     }
-
-    /// <summary>
-    /// Gets metadata for the specified video URL by invoking the external yt-dlp process,
-    /// reading its JSON output and deserializing it into a dictionary.
-    /// </summary>
-    /// <param name="url">The video or playlist URL to query with yt-dlp.</param>
-    /// <returns>
-    /// A dictionary of metadata keys to values parsed from yt-dlp's JSON output.
-    /// Returns <c>null</c> when the yt-dlp process could not be started.
-    /// </returns>
-    /// <exception cref="Exception">Thrown when yt-dlp exits with a non-zero code.</exception>
-    public async Task<Dictionary<string, object>?> GetVideoMetadataAsync(string url)
-    {
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = "yt-dlp",
-            Arguments =
-                $"-j --no-warnings  \"{url}\"",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-
-        using var process = Process.Start(psi);
-        if (process == null)
-            return null;
-
-        string output = await process.StandardOutput.ReadToEndAsync();
-        string error = await process.StandardError.ReadToEndAsync();
-
-        await process.WaitForExitAsync();
-
-        if (process.ExitCode != 0)
-            throw new Exception($"yt-dlp docker failed: {error}");
-
-        return JsonSerializer.Deserialize<Dictionary<string, object>>(output);
-    }
-
-
 }
