@@ -12,13 +12,14 @@ public enum YtDlpOperation { Audio, Metadata, Playlist }
 
 public interface IYtDlpRunner
 {
-    Task<MemoryStream> RunAsync(YtDlpOperation operation, string url, CancellationToken cancellationToken);
+    /// <summary>Returns a seekable stream. The caller must dispose it after use.</summary>
+    Task<Stream> RunAsync(YtDlpOperation operation, string url, CancellationToken cancellationToken);
 }
 
 internal sealed class YtDlpRunner(IYtDlpCookieProvider cookies, IYtDlpProcess process,
     ILogger<YtDlpRunner> logger) : IYtDlpRunner
 {
-    public async Task<MemoryStream> RunAsync(YtDlpOperation operation, string url, CancellationToken cancellationToken)
+    public async Task<Stream> RunAsync(YtDlpOperation operation, string url, CancellationToken cancellationToken)
     {
         var snapshot = await cookies.LoadAsync(cancellationToken);
         for (int attempt = 0; snapshot != null && attempt < 2; attempt++)
@@ -53,11 +54,11 @@ internal sealed class YtDlpRunner(IYtDlpCookieProvider cookies, IYtDlpProcess pr
     }
 
     // Only a rejected cookie jar is retryable. Never expose raw stderr or reuse partial output.
-    private async Task<MemoryStream?> TryRunAsync(YtDlpOperation operation, string url, string? path,
+    private async Task<Stream?> TryRunAsync(YtDlpOperation operation, string url, string? path,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var output = new MemoryStream();
+        Stream output = operation == YtDlpOperation.Audio ? CreateAudioFile() : new MemoryStream();
         try
         {
             var info = BuildCommand(operation, url, path);
@@ -80,6 +81,22 @@ internal sealed class YtDlpRunner(IYtDlpCookieProvider cookies, IYtDlpProcess pr
             output.Dispose();
             throw;
         }
+    }
+
+    // A retry must start with an empty stream. Keep full audio payloads off the managed heap
+    // and let the existing stream ownership handle cleanup on retries and after upload.
+    private static FileStream CreateAudioFile()
+    {
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.ReadWrite,
+            Share = FileShare.None,
+            Options = FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose
+        };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()), options);
     }
 
     private static ProcessStartInfo BuildCommand(YtDlpOperation operation, string url, string? path)
@@ -186,10 +203,13 @@ internal sealed class YtDlpProcess : IYtDlpProcess
     {
         cancellationToken.ThrowIfCancellationRequested();
         using var child = Process.Start(info) ?? throw new InvalidOperationException("Failed to start yt-dlp.");
+        // Process.Dispose leaves redirected readers open once they have been accessed directly.
+        using var stdout = child.StandardOutput;
+        using var stderr = child.StandardError;
+        var error = ReadErrorTailAsync(stderr, cancellationToken);
         try
         {
-            var error = child.StandardError.ReadToEndAsync(cancellationToken);
-            await child.StandardOutput.BaseStream.CopyToAsync(output, cancellationToken);
+            await stdout.BaseStream.CopyToAsync(output, cancellationToken);
             await child.WaitForExitAsync(cancellationToken);
             return (child.ExitCode, await error);
         }
@@ -198,7 +218,31 @@ internal sealed class YtDlpProcess : IYtDlpProcess
             if (!child.HasExited)
                 child.Kill(entireProcessTree: true);
             await child.WaitForExitAsync();
+            // Observe cancellation of the other pipe without masking the original failure.
+            await ((Task)error).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             throw;
         }
+    }
+
+    // Drain the whole pipe so the process cannot block on writes, retaining only its last 16 KiB of text.
+    private static async Task<string> ReadErrorTailAsync(StreamReader reader, CancellationToken token)
+    {
+        var buffer = new char[8192];
+        int offset = 0;
+        bool wrapped = false;
+        int read;
+        while ((read = await reader.ReadAsync(buffer.AsMemory(offset), token)) > 0)
+        {
+            offset += read;
+            if (offset == buffer.Length)
+            {
+                offset = 0;
+                wrapped = true;
+            }
+        }
+
+        return wrapped
+            ? string.Concat(buffer.AsSpan(offset), buffer.AsSpan(0, offset))
+            : new string(buffer, 0, offset);
     }
 }

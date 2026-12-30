@@ -41,7 +41,55 @@ public sealed class YtDlpRunnerTests : IDisposable
     {
         using var output = await _runner.RunAsync(operation, Url, default);
         Assert.Equal(0, output.Position);
-        Assert.Equal("success", Encoding.UTF8.GetString(output.ToArray()));
+        using var reader = new StreamReader(output);
+        Assert.Equal("success", await reader.ReadToEndAsync());
+    }
+
+    [Fact]
+    public async Task AudioFileIsSeekableAndDeletedWhenUploadEnds()
+    {
+        string path;
+        using (var audio = await _runner.RunAsync(YtDlpOperation.Audio, Url, default))
+        {
+            path = Assert.IsType<FileStream>(audio).Name;
+            Assert.True(audio.CanSeek);
+            Assert.Equal(0, audio.Position);
+            Assert.Equal(7, audio.Length);
+            await audio.CopyToAsync(Stream.Null);
+        }
+
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public async Task RealProcessClosesBothRedirectedPipesAndBoundsDiagnostics()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+
+        // Record the kernel pipe IDs so unrelated test-host file descriptors cannot affect the check.
+        var info = new ProcessStartInfo("/bin/sh")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            ArgumentList =
+            {
+                "-c",
+                "readlink /proc/self/fd/1; readlink /proc/self/fd/2; head -c 1048576 /dev/zero >&2; echo 'HTTP Error 401' >&2; exit 1"
+            }
+        };
+        using var output = new MemoryStream();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var result = await new YtDlpProcess().ExecuteAsync(info, output, timeout.Token);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.True(result.Error.Length <= 8192);
+        Assert.EndsWith("HTTP Error 401\n", result.Error);
+        var pipes = Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(2, pipes.Distinct().Count());
+        Assert.All(pipes, pipe => Assert.StartsWith("pipe:[", pipe));
+        var open = Directory.EnumerateFiles("/proc/self/fd").Select(name => new FileInfo(name).LinkTarget).ToList();
+        Assert.All(pipes, pipe => Assert.DoesNotContain(pipe, open));
     }
 
     [Theory]
@@ -203,7 +251,11 @@ public sealed class YtDlpRunnerTests : IDisposable
     public void Dispose()
     {
         _directory.Delete(true);
-        Assert.All(_process.Calls, call => Assert.False(File.Exists(call.Path)));
+        Assert.All(_process.Calls, call =>
+        {
+            Assert.False(File.Exists(call.Path));
+            Assert.False(File.Exists(call.AudioPath));
+        });
     }
 
     private sealed class Clock : TimeProvider
@@ -212,7 +264,7 @@ public sealed class YtDlpRunnerTests : IDisposable
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    private record Call(string[] Args, string? Path, string? Cookies);
+    private record Call(string[] Args, string? Path, string? Cookies, string? AudioPath);
 
     private sealed class FakeProcess : IYtDlpProcess
     {
@@ -230,7 +282,8 @@ public sealed class YtDlpRunnerTests : IDisposable
             var index = args.IndexOf("--cookies");
             var path = index < 0 ? null : args[index + 1];
             Assert.Equal(path == null, args.Contains("--no-cookies"));
-            var call = new Call(args.ToArray(), path, path == null ? null : File.ReadAllText(path));
+            var call = new Call(args.ToArray(), path, path == null ? null : File.ReadAllText(path),
+                (output as FileStream)?.Name);
             Calls.Enqueue(call);
             if (path != null)
             {

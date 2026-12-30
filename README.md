@@ -32,6 +32,6 @@ Set these ASP.NET Core environment variables on the backend to override the defa
 | `YtDlp__CookiesPath` | `/app/cookies/cookies.txt` | Cookie file path inside the backend. |
 | `YtDlp__CookieRetryCooldownMinutes` | `15` | Delay before reusing an unchanged rejected file. |
 
-The backend needs writable temporary storage for an isolated cookie copy per authenticated process. The mounted file stays read-only. Keep credentials outside Git and the Docker build context.
+The backend needs writable temporary storage for one audio file per concurrent download or upload and a private cookie copy per authenticated process. Audio files are deleted when their streams close, including on retries and cancellation. The mounted cookie file stays read-only. Keep credentials outside Git and the Docker build context.
 
 Run `dotnet test AlbumSaver.sln` with the .NET 8 SDK. Tests use synthetic cookies and fake yt-dlp and Telegram responses.

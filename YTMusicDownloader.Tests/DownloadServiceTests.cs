@@ -162,7 +162,7 @@ public sealed class DownloadServiceTests
         public int FailOnCall { get; init; }
         public List<YtDlpOperation> Calls { get; } = new();
 
-        public Task<MemoryStream> RunAsync(YtDlpOperation operation, string url, CancellationToken cancellationToken)
+        public Task<Stream> RunAsync(YtDlpOperation operation, string url, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             Calls.Add(operation);
@@ -171,7 +171,7 @@ public sealed class DownloadServiceTests
             var contents = operation == YtDlpOperation.Metadata
                 ? """{"title":"Test","artist":"Example","duration":5}"""
                 : "fixture";
-            return Task.FromResult(new MemoryStream(Encoding.UTF8.GetBytes(contents)));
+            return Task.FromResult<Stream>(new MemoryStream(Encoding.UTF8.GetBytes(contents)));
         }
     }
 

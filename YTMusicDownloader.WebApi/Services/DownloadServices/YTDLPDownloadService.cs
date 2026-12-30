@@ -210,8 +210,8 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
 
 
             _logger.LogInformation("Downloading track {TrackId} with yt-dlp for chat {ChatId}.", track.Id, chatId);
-            using var memoryStream = await runner.RunAsync(YtDlpOperation.Audio, track.Url, cancellationToken);
-            if (memoryStream.Length == 0)
+            using var audioStream = await runner.RunAsync(YtDlpOperation.Audio, track.Url, cancellationToken);
+            if (audioStream.Length == 0)
             {
                 _logger.LogWarning("yt-dlp returned empty audio for track {TrackId}.", track.Id);
                 return false;
@@ -220,7 +220,7 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
             _logger.LogInformation("Uploading track {TrackId} to Telegram for chat {ChatId}.", track.Id, chatId);
 
             var sentAudio = await _botService.Client.SendAudioAsync(chatId,
-                new InputFileStream(memoryStream, track.Title + ".m4a"),
+                new InputFileStream(audioStream, track.Title + ".m4a"),
                 cancellationToken: cancellationToken,
                 duration: track.Duration.HasValue ? (int?)track.Duration.Value.TotalSeconds : null,
                 parseMode: ParseMode.Html,
@@ -255,8 +255,8 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
                 return true;
             }
 
-            using var memoryStream = await runner.RunAsync(YtDlpOperation.Audio, track, cancellationToken);
-            if (memoryStream.Length == 0)
+            using var audioStream = await runner.RunAsync(YtDlpOperation.Audio, track, cancellationToken);
+            if (audioStream.Length == 0)
                 return false;
 
             var metadata = await GetVideoMetadataAsync(track, cancellationToken);
@@ -267,7 +267,7 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
                 : (int?)null;
 
             var sentAudio = await _botService.Client.SendAudioAsync(chatId,
-                new InputFileStream(memoryStream, title + ".m4a"),
+                new InputFileStream(audioStream, title + ".m4a"),
                 cancellationToken: CancellationToken.None,
                 duration: duration,
                 title: title,
