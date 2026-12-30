@@ -69,7 +69,8 @@ internal sealed class YtDlpRunner(IYtDlpCookieProvider cookies, IYtDlpProcess pr
             }
 
             if (path == null || !IsAuthenticationFailure(error))
-                throw new InvalidOperationException($"yt-dlp {operation} failed with exit code {exitCode}.");
+                throw new InvalidOperationException(
+                    $"yt-dlp {operation} failed with exit code {exitCode} ({(path == null ? "anonymous" : "with cookies")}): {FailureReason(error)}.");
 
             output.Dispose();
             return null;
@@ -108,6 +109,18 @@ internal sealed class YtDlpRunner(IYtDlpCookieProvider cookies, IYtDlpProcess pr
         args.Add("--");
         args.Add(url);
         return info;
+    }
+
+    // Only include known diagnostics. stderr can contain signed media URLs or credentials.
+    private static string FailureReason(string error)
+    {
+        if (IsAuthenticationFailure(error))
+            return "authentication required";
+
+        string[] reasons = ["HTTP Error 429", "HTTP Error 403", "challenge solving failed",
+            "requested format is not available", "video unavailable", "timed out", "connection reset"];
+        return Array.Find(reasons, reason => error.Contains(reason, StringComparison.OrdinalIgnoreCase))
+            ?? "unclassified error";
     }
 
     private static bool IsAuthenticationFailure(string error)

@@ -157,14 +157,18 @@ public sealed class YtDlpRunnerTests : IDisposable
         _process.Result = _ => "401 Unauthorized sensitive-value";
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => RunAsync());
         Assert.DoesNotContain("sensitive-value", failure.Message);
+        Assert.Contains("anonymous", failure.Message);
+        Assert.Contains("authentication required", failure.Message);
         Assert.Equal(new[] { First, null }, _process.Calls.Select(c => c.Cookies));
     }
 
     [Fact]
     public async Task UnrelatedErrorDoesNotRetry()
     {
-        _process.Result = _ => "HTTP Error 403: Forbidden";
-        await Assert.ThrowsAsync<InvalidOperationException>(() => RunAsync());
+        _process.Result = _ => "HTTP Error 403: Forbidden sensitive-value";
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => RunAsync());
+        Assert.Contains("HTTP Error 403", failure.Message);
+        Assert.DoesNotContain("sensitive-value", failure.Message);
         Assert.Single(_process.Calls);
     }
 

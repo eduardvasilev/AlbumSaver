@@ -35,31 +35,65 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
 
     public async Task SendAlbumAsync(DownloadRequest request, CancellationToken cancellationToken)
     {
-
-        AlbumTracksResult result = await _trackClient.GetAlbumTracksAsync(request.YouTubeMusicPlaylistUrl, CancellationToken.None);
-
-        if (result != null && result.Tracks.Any())
+        var chatId = request.UserId;
+        _logger.LogInformation("Loading album for chat {ChatId}.", chatId);
+        var album = await _trackClient.GetAlbumTracksAsync(request.YouTubeMusicPlaylistUrl, cancellationToken);
+        if (album?.Tracks is not { Count: > 0 } tracks)
         {
-            string cover = result.Thumbnails.Skip(1).FirstOrDefault()?.Url;
-            if (!string.IsNullOrWhiteSpace(cover))
-            {
-                InputFileUrl inputOnlineFile = new InputFileUrl(cover);
-
-                await _botService.Client.SendPhotoAsync(request.UserId,
-                      inputOnlineFile, caption: result.AlbumTitle);
-            }
-
-            foreach (var track in result.Tracks)
-            {
-                var thumbnail = new InputFileUrl(track.Thumbnails.MinBy(x => x.Resolution.Width).Url);
-                if (!await TrySendWithYTDLP(request.UserId, track, thumbnail, cancellationToken))
-                    _logger.LogWarning("Failed to send album track {TrackUrl} to chat {ChatId}.", track.Url, request.UserId);
-
-            }
-
-
-            await _paymentService.SendDonateMessageAsync(request.UserId);
+            _logger.LogWarning("Album returned no tracks for chat {ChatId}.", chatId);
+            return;
         }
+
+        var cover = album.Thumbnails?.Skip(1).FirstOrDefault()?.Url;
+        if (!string.IsNullOrWhiteSpace(cover))
+        {
+            try
+            {
+                await _botService.Client.SendPhotoAsync(chatId, new InputFileUrl(cover),
+                    caption: album.AlbumTitle, cancellationToken: cancellationToken);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "Unable to send album cover to chat {ChatId}. Continuing with tracks.", chatId);
+            }
+        }
+
+        var sent = 0;
+        for (var index = 0; index < tracks.Count; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var track = tracks[index];
+            _logger.LogInformation("Processing album track {Position}/{Total} ({TrackId}) for chat {ChatId}.",
+                index + 1, tracks.Count, track?.Id, chatId);
+            try
+            {
+                if (string.IsNullOrWhiteSpace(track?.Id))
+                {
+                    _logger.LogWarning("Skipping album track {Position}/{Total} without a video ID for chat {ChatId}.",
+                        index + 1, tracks.Count, chatId);
+                    continue;
+                }
+
+                var thumbnail = track.Thumbnails?.Where(t => !string.IsNullOrWhiteSpace(t?.Url))
+                    .MinBy(t => t.Resolution?.Width ?? int.MaxValue)?.Url;
+                var image = Uri.TryCreate(thumbnail, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+                    ? new InputFileUrl(thumbnail) : null;
+                if (await TrySendWithYTDLP(chatId, track, image, cancellationToken))
+                    sent++;
+                else
+                    _logger.LogWarning("Album track {Position}/{Total} ({TrackId}) failed for chat {ChatId}.",
+                        index + 1, tracks.Count, track.Id, chatId);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogError(ex, "Failed preparing album track {Position}/{Total} ({TrackId}) for chat {ChatId}.",
+                    index + 1, tracks.Count, track?.Id, chatId);
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        _logger.LogInformation("Album delivery finished for chat {ChatId}. Sent {Sent}/{Total} tracks.", chatId, sent, tracks.Count);
+        await _paymentService.SendDonateMessageAsync(chatId);
     }
 
     public async Task SendTrackAsync(DownloadRequest model, CancellationToken cancellationToken)
@@ -131,14 +165,14 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
         try
         {
             await _botService.Client.SendAudioAsync(chatId, InputFile.FromFileId(fileId),
-                cancellationToken: CancellationToken.None,
+                cancellationToken: cancellationToken,
                 duration: duration,
                 title: title,
                 performer: performer,
                 disableNotification: true);
             return true;
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(exception, "Cached Telegram file ID is unusable for {TrackUrl}; sending track from download.", trackUrl);
             return false;
@@ -175,13 +209,19 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
             }
 
 
+            _logger.LogInformation("Downloading track {TrackId} with yt-dlp for chat {ChatId}.", track.Id, chatId);
             using var memoryStream = await runner.RunAsync(YtDlpOperation.Audio, track.Url, cancellationToken);
             if (memoryStream.Length == 0)
+            {
+                _logger.LogWarning("yt-dlp returned empty audio for track {TrackId}.", track.Id);
                 return false;
+            }
+
+            _logger.LogInformation("Uploading track {TrackId} to Telegram for chat {ChatId}.", track.Id, chatId);
 
             var sentAudio = await _botService.Client.SendAudioAsync(chatId,
                 new InputFileStream(memoryStream, track.Title + ".m4a"),
-                cancellationToken: CancellationToken.None,
+                cancellationToken: cancellationToken,
                 duration: track.Duration.HasValue ? (int?)track.Duration.Value.TotalSeconds : null,
                 parseMode: ParseMode.Html,
                 thumbnail: thump,
