@@ -41,6 +41,11 @@ namespace YTMusicDownloader.WebApi
             services.AddScoped<ITrackClient, TrackClient>();
             services.AddScoped<IArtistClient, ArtistClient>();
             services.AddTransient<StreamDownloader>();
+            services.Configure<YtDlpOptions>(Configuration.GetSection("YtDlp"));
+            services.AddSingleton(TimeProvider.System);
+            services.AddSingleton<IYtDlpCookieProvider, YtDlpCookieProvider>();
+            services.AddSingleton<IYtDlpProcess, YtDlpProcess>();
+            services.AddSingleton<IYtDlpRunner, YtDlpRunner>();
             services.AddScoped<IDownloadService, YTDLPDownloadService>();
             services.AddSingleton<ITelegramFilesService>(_ =>
                 new TelegramFilesService(Configuration.GetConnectionString("Postgres")

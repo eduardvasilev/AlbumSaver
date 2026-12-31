@@ -7,6 +7,8 @@ using AngleSharp.Io;
 using Asp.Versioning;
 using Microsoft.ApplicationInsights;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Telegram.Bot;
 using Telegram.Bot.Types;
@@ -32,9 +34,12 @@ namespace YTMusicDownloader.WebApi.Controllers
         private readonly IDownloadService _downloadService;
         private readonly IBotService _botService;
         private readonly TelemetryClient _telemetryClient;
+        private readonly IHostApplicationLifetime _lifetime;
+        private readonly ILogger<TelegramWebController> _logger;
 
         public TelegramWebController(ISearchService searchService,
-            ITracksService tracksService, IArtistsService artistsService, IDownloadService downloadService, IBotService botService, TelemetryClient telemetryClient)
+            ITracksService tracksService, IArtistsService artistsService, IDownloadService downloadService, IBotService botService, TelemetryClient telemetryClient,
+            IHostApplicationLifetime lifetime, ILogger<TelegramWebController> logger)
         {
             _searchService = searchService;
             _tracksService = tracksService;
@@ -42,6 +47,8 @@ namespace YTMusicDownloader.WebApi.Controllers
             _downloadService = downloadService;
             _botService = botService;
             _telemetryClient = telemetryClient;
+            _lifetime = lifetime;
+            _logger = logger;
         }
 
         [HttpGet("/search")]
@@ -142,7 +149,11 @@ namespace YTMusicDownloader.WebApi.Controllers
                                 UserId = userId,
                                 YouTubeMusicPlaylistUrl = youTubeMusicPlaylistUrl
                             };
-                            await _downloadService.SendAlbumAsync(model, cancellationToken);
+                            // Telegram delivery can outlive the web client. Keep the request scope alive
+                            // by awaiting the batch, but only stop it when the application shuts down.
+                            using var disconnect = cancellationToken.Register(() =>
+                                _logger.LogWarning("HTTP request disconnected for chat {ChatId}. Album delivery will continue.", userId));
+                            await _downloadService.SendAlbumAsync(model, _lifetime.ApplicationStopping);
 
                             break;
                         }
@@ -162,8 +173,14 @@ namespace YTMusicDownloader.WebApi.Controllers
 
                 return Ok();
             }
-            catch (Exception)
+            catch (OperationCanceledException) when (_lifetime.ApplicationStopping.IsCancellationRequested)
             {
+                _logger.LogWarning("Shutdown interrupted {EntityType} delivery for chat {ChatId}.", entityType, userId);
+                throw;
+            }
+            catch (Exception exception)
+            {
+                _logger.LogError(exception, "Failed to deliver {EntityType} to chat {ChatId}.", entityType, userId);
                 await _botService.Client.SendTextMessageAsync(new ChatId(userId),
                     "We're sorry. Something went wrong during sending. Please try again or use /feedback command to describe your issue.");
 

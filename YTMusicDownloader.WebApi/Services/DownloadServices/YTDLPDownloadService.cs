@@ -1,7 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -11,7 +9,7 @@ using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using Microsoft.Extensions.Logging;
 
-using YoutubeExplode.Common;
+using YTMusicDownloader.WebApi.Services.DownloadServices;
 using YTMusicAPI.Abstraction;
 using YTMusicAPI.Model;
 using YTMusicAPI.Model.Domain;
@@ -23,7 +21,8 @@ using Video = YoutubeExplode.Videos.Video;
 namespace YTMusicDownloader.WebApi.Services;
 
 public class YTDLPDownloadService(IBotService botService, ITrackClient trackClient,
-    IPaymentService paymentService, ITelegramFilesService telegramFilesService, ILogger<YTDLPDownloadService> logger) : IDownloadService
+    IPaymentService paymentService, ITelegramFilesService telegramFilesService, ILogger<YTDLPDownloadService> logger,
+    IYtDlpRunner runner) : IDownloadService
 
 {
     private readonly IBotService _botService = botService;
@@ -36,31 +35,65 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
 
     public async Task SendAlbumAsync(DownloadRequest request, CancellationToken cancellationToken)
     {
-
-        AlbumTracksResult result = await _trackClient.GetAlbumTracksAsync(request.YouTubeMusicPlaylistUrl, CancellationToken.None);
-
-        if (result != null && result.Tracks.Any())
+        var chatId = request.UserId;
+        _logger.LogInformation("Loading album for chat {ChatId}.", chatId);
+        var album = await _trackClient.GetAlbumTracksAsync(request.YouTubeMusicPlaylistUrl, cancellationToken);
+        if (album?.Tracks is not { Count: > 0 } tracks)
         {
-            string cover = result.Thumbnails.Skip(1).FirstOrDefault()?.Url;
-            if (!string.IsNullOrWhiteSpace(cover))
-            {
-                InputFileUrl inputOnlineFile = new InputFileUrl(cover);
-
-                await _botService.Client.SendPhotoAsync(request.UserId,
-                      inputOnlineFile, caption: result.AlbumTitle);
-            }
-
-            foreach (var track in result.Tracks)
-            {
-                var thumbnail = new InputFileUrl(track.Thumbnails.MinBy(x => x.Resolution.Width).Url);
-                if (!await TrySendWithYTDLP(request.UserId, track, thumbnail, cancellationToken))
-                    _logger.LogWarning("Failed to send album track {TrackUrl} to chat {ChatId}.", track.Url, request.UserId);
-
-            }
-
-
-            await _paymentService.SendDonateMessageAsync(request.UserId);
+            _logger.LogWarning("Album returned no tracks for chat {ChatId}.", chatId);
+            return;
         }
+
+        var cover = album.Thumbnails?.Skip(1).FirstOrDefault()?.Url;
+        if (!string.IsNullOrWhiteSpace(cover))
+        {
+            try
+            {
+                await _botService.Client.SendPhotoAsync(chatId, new InputFileUrl(cover),
+                    caption: album.AlbumTitle, cancellationToken: cancellationToken);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "Unable to send album cover to chat {ChatId}. Continuing with tracks.", chatId);
+            }
+        }
+
+        var sent = 0;
+        for (var index = 0; index < tracks.Count; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var track = tracks[index];
+            _logger.LogInformation("Processing album track {Position}/{Total} ({TrackId}) for chat {ChatId}.",
+                index + 1, tracks.Count, track?.Id, chatId);
+            try
+            {
+                if (string.IsNullOrWhiteSpace(track?.Id))
+                {
+                    _logger.LogWarning("Skipping album track {Position}/{Total} without a video ID for chat {ChatId}.",
+                        index + 1, tracks.Count, chatId);
+                    continue;
+                }
+
+                var thumbnail = track.Thumbnails?.Where(t => !string.IsNullOrWhiteSpace(t?.Url))
+                    .MinBy(t => t.Resolution?.Width ?? int.MaxValue)?.Url;
+                var image = Uri.TryCreate(thumbnail, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https"
+                    ? new InputFileUrl(thumbnail) : null;
+                if (await TrySendWithYTDLP(chatId, track, image, cancellationToken))
+                    sent++;
+                else
+                    _logger.LogWarning("Album track {Position}/{Total} ({TrackId}) failed for chat {ChatId}.",
+                        index + 1, tracks.Count, track.Id, chatId);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogError(ex, "Failed preparing album track {Position}/{Total} ({TrackId}) for chat {ChatId}.",
+                    index + 1, tracks.Count, track?.Id, chatId);
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        _logger.LogInformation("Album delivery finished for chat {ChatId}. Sent {Sent}/{Total} tracks.", chatId, sent, tracks.Count);
+        await _paymentService.SendDonateMessageAsync(chatId);
     }
 
     public async Task SendTrackAsync(DownloadRequest model, CancellationToken cancellationToken)
@@ -132,14 +165,14 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
         try
         {
             await _botService.Client.SendAudioAsync(chatId, InputFile.FromFileId(fileId),
-                cancellationToken: CancellationToken.None,
+                cancellationToken: cancellationToken,
                 duration: duration,
                 title: title,
                 performer: performer,
                 disableNotification: true);
             return true;
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(exception, "Cached Telegram file ID is unusable for {TrackUrl}; sending track from download.", trackUrl);
             return false;
@@ -176,13 +209,19 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
             }
 
 
-            using var memoryStream = await DownloadAudioAsync(track.Url);
-            if (memoryStream == null)
+            _logger.LogInformation("Downloading track {TrackId} with yt-dlp for chat {ChatId}.", track.Id, chatId);
+            using var audioStream = await runner.RunAsync(YtDlpOperation.Audio, track.Url, cancellationToken);
+            if (audioStream.Length == 0)
+            {
+                _logger.LogWarning("yt-dlp returned empty audio for track {TrackId}.", track.Id);
                 return false;
+            }
+
+            _logger.LogInformation("Uploading track {TrackId} to Telegram for chat {ChatId}.", track.Id, chatId);
 
             var sentAudio = await _botService.Client.SendAudioAsync(chatId,
-                new InputFileStream(memoryStream, track.Title + ".m4a"),
-                cancellationToken: CancellationToken.None,
+                new InputFileStream(audioStream, track.Title + ".m4a"),
+                cancellationToken: cancellationToken,
                 duration: track.Duration.HasValue ? (int?)track.Duration.Value.TotalSeconds : null,
                 parseMode: ParseMode.Html,
                 thumbnail: thump,
@@ -196,7 +235,7 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
 
         }
 
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogError(exception, "Failed to send track {TrackUrl} to chat {ChatId}.", track.Url, chatId);
             return false;
@@ -216,11 +255,11 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
                 return true;
             }
 
-            using var memoryStream = await DownloadAudioAsync(track);
-            if (memoryStream == null)
+            using var audioStream = await runner.RunAsync(YtDlpOperation.Audio, track, cancellationToken);
+            if (audioStream.Length == 0)
                 return false;
 
-            var metadata = await GetVideoMetadataAsync(track);
+            var metadata = await GetVideoMetadataAsync(track, cancellationToken);
             var title = metadata?["title"]?.ToString() ?? "audio";
             var artist = metadata?["artist"]?.ToString();
             var duration = metadata != null && int.TryParse(metadata["duration"]?.ToString(), out var seconds)
@@ -228,7 +267,7 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
                 : (int?)null;
 
             var sentAudio = await _botService.Client.SendAudioAsync(chatId,
-                new InputFileStream(memoryStream, title + ".m4a"),
+                new InputFileStream(audioStream, title + ".m4a"),
                 cancellationToken: CancellationToken.None,
                 duration: duration,
                 title: title,
@@ -237,7 +276,7 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
             await SaveFileIdAsync(track, sentAudio.Audio.FileId);
             return true;
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             _logger.LogError(exception, "Failed to send track {TrackUrl} to chat {ChatId}.", track, chatId);
             return false;
@@ -246,38 +285,12 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
     }
 
 
-    private async Task<List<string>> GetPlaylistVideoUrlsAsync(string playlistUrl)
+    private async Task<List<string>> GetPlaylistVideoUrlsAsync(string playlistUrl, CancellationToken cancellationToken)
     {
-        var psi = new ProcessStartInfo
-        {
-            FileName = "yt-dlp",
-            Arguments =
-                $"--flat-playlist -J --no-warnings \"{playlistUrl}\"",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-
-        using var process = Process.Start(psi);
-
-        if (process == null)
-            return null;
-
-        var errorTask = process.StandardError.ReadToEndAsync();
-        string json = await process.StandardOutput.ReadToEndAsync();
-
-        await process.WaitForExitAsync();
-        string error = await errorTask;
-
-
-        if (process.ExitCode != 0)
-            throw new Exception($"yt-dlp docker failed: {error}");
-
-        using var doc = JsonDocument.Parse(json);
-        var entries = doc.RootElement.GetProperty("entries");
-
+        using var output = await runner.RunAsync(YtDlpOperation.Playlist, playlistUrl, cancellationToken);
+        using var doc = await JsonDocument.ParseAsync(output, cancellationToken: cancellationToken);
         var urls = new List<string>();
-        foreach (var entry in entries.EnumerateArray())
+        foreach (var entry in doc.RootElement.GetProperty("entries").EnumerateArray())
         {
             if (entry.TryGetProperty("url", out var id))
                 urls.Add(id.GetString());
@@ -286,80 +299,11 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
         return urls;
     }
 
-
-    private async Task<MemoryStream?> DownloadAudioAsync(string videoUrl)
+    public async Task<Dictionary<string, object>?> GetVideoMetadataAsync(string url,
+        CancellationToken cancellationToken = default)
     {
-        var psi = new ProcessStartInfo
-        {
-            FileName = "yt-dlp",
-            Arguments =
-                $"-f bestaudio[ext=m4a]/bestaudio[acodec^=mp4a] --buffer-size 16K " +
-                $"-o - --quiet --no-warnings --no-playlist \"{videoUrl}\"",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-
-        using var process = new Process { StartInfo = psi };
-        process.Start();
-
-        var stream = new MemoryStream();
-        var errorTask = process.StandardError.ReadToEndAsync();
-        await process.StandardOutput.BaseStream.CopyToAsync(stream);
-        await process.WaitForExitAsync();
-        var error = await errorTask;
-
-        if (process.ExitCode != 0)
-        {
-            stream.Dispose();
-            throw new Exception($"yt-dlp docker failed: {error}");
-        }
-
-        stream.Position = 0;
-        return stream.Length > 0 ? stream : null;
+        using var output = await runner.RunAsync(YtDlpOperation.Metadata, url, cancellationToken);
+        return await JsonSerializer.DeserializeAsync<Dictionary<string, object>>(output,
+            cancellationToken: cancellationToken);
     }
-
-
-
-    /// <summary>
-    /// Gets metadata for the specified video URL by invoking the external yt-dlp process,
-    /// reading its JSON output and deserializing it into a dictionary.
-    /// </summary>
-    /// <param name="url">The video or playlist URL to query with yt-dlp.</param>
-    /// <returns>
-    /// A dictionary of metadata keys to values parsed from yt-dlp's JSON output.
-    /// Returns <c>null</c> when the yt-dlp process could not be started.
-    /// </returns>
-    /// <exception cref="Exception">Thrown when yt-dlp exits with a non-zero code.</exception>
-    public async Task<Dictionary<string, object>?> GetVideoMetadataAsync(string url)
-    {
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = "yt-dlp",
-            Arguments =
-                $"-j --no-warnings  \"{url}\"",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-
-        using var process = Process.Start(psi);
-        if (process == null)
-            return null;
-
-        var errorTask = process.StandardError.ReadToEndAsync();
-        string output = await process.StandardOutput.ReadToEndAsync();
-
-        await process.WaitForExitAsync();
-        string error = await errorTask;
-
-
-        if (process.ExitCode != 0)
-            throw new Exception($"yt-dlp docker failed: {error}");
-
-        return JsonSerializer.Deserialize<Dictionary<string, object>>(output);
-    }
-
-
 }
