@@ -277,6 +277,7 @@ public sealed class YtDlpRunnerTests : IDisposable
         {
             var args = info.ArgumentList;
             Assert.Contains("--ignore-config", args);
+            Assert.Contains("--no-js-runtimes", args);
             Assert.Equal("--", args[^2]);
             Assert.Equal(Url, args[^1]);
             var index = args.IndexOf("--cookies");

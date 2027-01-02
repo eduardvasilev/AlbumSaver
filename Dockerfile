@@ -1,13 +1,9 @@
 #See https://aka.ms/customizecontainer to learn how to customize your debug container and how Visual Studio uses this Dockerfile to build your images for faster debugging.
 
-FROM denoland/deno:bin AS deno
-
 FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS base
 WORKDIR /app
 
 ENV ASPNETCORE_URLS=http://+:5000
-
-COPY --from=deno /deno /usr/local/bin/deno
 
 RUN apt-get update && \
     apt-get install -y python3 python3-pip ffmpeg && \

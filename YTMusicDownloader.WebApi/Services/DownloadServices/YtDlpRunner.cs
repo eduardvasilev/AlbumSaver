@@ -109,6 +109,8 @@ internal sealed class YtDlpRunner(IYtDlpCookieProvider cookies, IYtDlpProcess pr
         };
         var args = info.ArgumentList;
         args.Add("--ignore-config");
+        // Authentication comes from the cookie file, so never depend on a JavaScript runtime.
+        args.Add("--no-js-runtimes");
         args.Add(path == null ? "--no-cookies" : "--cookies");
         if (path != null)
             args.Add(path);
