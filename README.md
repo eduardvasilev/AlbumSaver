@@ -32,7 +32,7 @@ Set these ASP.NET Core environment variables on the backend to override the defa
 | `YtDlp__CookiesPath` | `/app/cookies/cookies.txt` | Cookie file path inside the backend. |
 | `YtDlp__CookieRetryCooldownMinutes` | `15` | Delay before reusing an unchanged rejected file. |
 
-No JavaScript runtime is installed; yt-dlp receives the cookie file directly via `--cookies` (and `--no-js-runtimes`), so authentication works without Deno.
+The backend installs QuickJS (quickjs-ng) instead of Deno. yt-dlp receives the cookie file directly via `--cookies` and uses `--js-runtimes quickjs` to solve YouTube's JavaScript challenges; authentication still comes from the cookie file.
 
 The backend needs writable temporary storage for one audio file per concurrent download or upload and a private cookie copy per authenticated process. Audio files are deleted when their streams close, including on retries and cancellation. The mounted cookie file stays read-only. Keep credentials outside Git and the Docker build context.
 

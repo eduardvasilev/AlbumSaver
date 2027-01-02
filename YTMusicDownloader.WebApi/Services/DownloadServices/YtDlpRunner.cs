@@ -109,8 +109,9 @@ internal sealed class YtDlpRunner(IYtDlpCookieProvider cookies, IYtDlpProcess pr
         };
         var args = info.ArgumentList;
         args.Add("--ignore-config");
-        // Authentication comes from the cookie file, so never depend on a JavaScript runtime.
-        args.Add("--no-js-runtimes");
+        // yt-dlp needs a JS runtime to solve YouTube challenges; cookies alone are not enough.
+        args.Add("--js-runtimes");
+        args.Add("quickjs");
         args.Add(path == null ? "--no-cookies" : "--cookies");
         if (path != null)
             args.Add(path);
