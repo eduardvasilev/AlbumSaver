@@ -303,7 +303,21 @@ public class YTDLPDownloadService(IBotService botService, ITrackClient trackClie
         CancellationToken cancellationToken = default)
     {
         using var output = await runner.RunAsync(YtDlpOperation.Metadata, url, cancellationToken);
-        return await JsonSerializer.DeserializeAsync<Dictionary<string, object>>(output,
-            cancellationToken: cancellationToken);
+        using var document = await JsonDocument.ParseAsync(output, cancellationToken: cancellationToken);
+        var metadata = new Dictionary<string, object>();
+        foreach (var name in new[] { "title", "artist", "duration" })
+        {
+            if (!document.RootElement.TryGetProperty(name, out var value))
+                continue;
+
+            metadata[name] = value.ValueKind switch
+            {
+                JsonValueKind.String => value.GetString()!,
+                JsonValueKind.Number when value.TryGetInt32(out var number) => number,
+                _ => value.GetRawText()
+            };
+        }
+
+        return metadata;
     }
 }

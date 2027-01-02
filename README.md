@@ -31,6 +31,9 @@ Set these ASP.NET Core environment variables on the backend to override the defa
 | `YtDlp__CookiesEnabled` | `true` | Set to `false` for anonymous access only. |
 | `YtDlp__CookiesPath` | `/app/cookies/cookies.txt` | Cookie file path inside the backend. |
 | `YtDlp__CookieRetryCooldownMinutes` | `15` | Delay before reusing an unchanged rejected file. |
+| `YtDlp__MaxConcurrentProcesses` | `1` | Maximum number of simultaneous yt-dlp processes. |
+
+Multiple HTTP requests can be processed at the same time. By default only one yt-dlp process runs at a time, so parallel requests wait for each other instead of starting several heavy Python processes and exhausting container memory. Increase the value only if the host has enough RAM.
 
 The backend installs QuickJS (quickjs-ng) instead of Deno. yt-dlp receives the cookie file directly via `--cookies` and uses `--js-runtimes quickjs` to solve YouTube's JavaScript challenges; authentication still comes from the cookie file.
 

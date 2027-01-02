@@ -14,6 +14,7 @@ internal sealed class YtDlpOptions
     public bool CookiesEnabled { get; set; } = true;
     public string CookiesPath { get; set; } = "/app/cookies/cookies.txt";
     public int CookieRetryCooldownMinutes { get; set; } = 15;
+    public int MaxConcurrentProcesses { get; set; } = 1;
 }
 
 internal sealed record CookieSnapshot(byte[] Contents, string Version);

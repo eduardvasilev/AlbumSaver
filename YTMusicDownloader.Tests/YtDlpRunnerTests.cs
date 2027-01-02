@@ -23,10 +23,10 @@ public sealed class YtDlpRunnerTests : IDisposable
 
     public YtDlpRunnerTests()
     {
-        _options = new() { CookiesPath = Path.Combine(_directory.FullName, "cookies.txt") };
+        _options = new() { CookiesPath = Path.Combine(_directory.FullName, "cookies.txt"), MaxConcurrentProcesses = 4 };
         var provider = new YtDlpCookieProvider(Options.Create(_options), _clock,
             NullLogger<YtDlpCookieProvider>.Instance);
-        _runner = new(provider, _process, NullLogger<YtDlpRunner>.Instance);
+        _runner = new(provider, _process, Options.Create(_options), NullLogger<YtDlpRunner>.Instance);
         Replace(First);
     }
 
@@ -236,6 +236,42 @@ public sealed class YtDlpRunnerTests : IDisposable
         await RunAsync();
         Assert.Equal(4, _process.Calls.Where(c => c.Path != null).Select(c => c.Path).Distinct().Count());
         Assert.Equal(5, _process.Calls.Count(c => c.Cookies == null));
+    }
+
+    [Fact]
+    public async Task ConcurrentProcessesAreLimitedByConfiguration()
+    {
+        var options = new YtDlpOptions
+        {
+            CookiesPath = _options.CookiesPath,
+            MaxConcurrentProcesses = 1
+        };
+        var provider = new YtDlpCookieProvider(Options.Create(options), _clock,
+            NullLogger<YtDlpCookieProvider>.Instance);
+        var process = new FakeProcess();
+        var runner = new YtDlpRunner(provider, process, Options.Create(options),
+            NullLogger<YtDlpRunner>.Instance);
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.BeforeResult = async call =>
+        {
+            if (call.Cookies == First)
+            {
+                firstStarted.TrySetResult();
+                await releaseFirst.Task;
+            }
+        };
+
+        var first = runner.RunAsync(YtDlpOperation.Audio, Url, default);
+        await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var second = runner.RunAsync(YtDlpOperation.Audio, Url, default);
+        await Task.Delay(200);
+        Assert.Single(process.Calls);
+
+        releaseFirst.TrySetResult();
+        using var firstStream = await first;
+        using var secondStream = await second;
+        Assert.Equal(2, process.Calls.Count);
     }
 
     [Fact]

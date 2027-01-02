@@ -5,6 +5,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace YTMusicDownloader.WebApi.Services.DownloadServices;
 
@@ -17,8 +18,12 @@ public interface IYtDlpRunner
 }
 
 internal sealed class YtDlpRunner(IYtDlpCookieProvider cookies, IYtDlpProcess process,
-    ILogger<YtDlpRunner> logger) : IYtDlpRunner
+    IOptions<YtDlpOptions> options, ILogger<YtDlpRunner> logger) : IYtDlpRunner
 {
+    // Multiple requests can download tracks at the same time. Keep the number of heavy
+    // yt-dlp/Python processes bounded so two parallel requests do not exhaust container memory.
+    private readonly SemaphoreSlim _processGate = new(Math.Max(1, options.Value.MaxConcurrentProcesses));
+
     public async Task<Stream> RunAsync(YtDlpOperation operation, string url, CancellationToken cancellationToken)
     {
         var snapshot = await cookies.LoadAsync(cancellationToken);
@@ -58,9 +63,11 @@ internal sealed class YtDlpRunner(IYtDlpCookieProvider cookies, IYtDlpProcess pr
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        Stream output = operation == YtDlpOperation.Audio ? CreateAudioFile() : new MemoryStream();
+        await _processGate.WaitAsync(cancellationToken);
+        Stream? output = null;
         try
         {
+            output = CreateTempFile();
             var info = BuildCommand(operation, url, path);
             var (exitCode, error) = await process.ExecuteAsync(info, output, cancellationToken);
             if (exitCode == 0)
@@ -74,18 +81,23 @@ internal sealed class YtDlpRunner(IYtDlpCookieProvider cookies, IYtDlpProcess pr
                     $"yt-dlp {operation} failed with exit code {exitCode} ({(path == null ? "anonymous" : "with cookies")}): {FailureReason(error)}.");
 
             output.Dispose();
+            output = null;
             return null;
         }
         catch
         {
-            output.Dispose();
+            output?.Dispose();
             throw;
+        }
+        finally
+        {
+            _processGate.Release();
         }
     }
 
-    // A retry must start with an empty stream. Keep full audio payloads off the managed heap
+    // A retry must start with an empty stream. Keep full payloads off the managed heap
     // and let the existing stream ownership handle cleanup on retries and after upload.
-    private static FileStream CreateAudioFile()
+    private static FileStream CreateTempFile()
     {
         var options = new FileStreamOptions
         {

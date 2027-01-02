@@ -5,6 +5,9 @@ ARG TARGETARCH
 WORKDIR /app
 
 ENV ASPNETCORE_URLS=http://+:5000
+# Keep the managed heap small on memory-constrained hosts.
+ENV DOTNET_gcServer=0
+ENV DOTNET_GCConserveMemory=5
 
 # yt-dlp needs a JavaScript runtime to solve YouTube challenges. Use QuickJS instead of Deno.
 RUN apt-get update && \
