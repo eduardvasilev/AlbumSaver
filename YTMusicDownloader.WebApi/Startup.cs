@@ -43,6 +43,7 @@ namespace YTMusicDownloader.WebApi
             services.AddTransient<StreamDownloader>();
             services.Configure<YtDlpOptions>(Configuration.GetSection("YtDlp"));
             services.AddSingleton(TimeProvider.System);
+            services.AddSingleton<IYtDlpCookieNotifier, TelegramYtDlpCookieNotifier>();
             services.AddSingleton<IYtDlpCookieProvider, YtDlpCookieProvider>();
             services.AddSingleton<IYtDlpProcess, YtDlpProcess>();
             services.AddSingleton<IYtDlpRunner, YtDlpRunner>();

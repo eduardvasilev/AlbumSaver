@@ -19,12 +19,13 @@ public sealed class YtDlpRunnerTests : IDisposable
     private readonly Clock _clock = new();
     private readonly YtDlpOptions _options;
     private readonly FakeProcess _process = new();
+    private readonly Notifier _notifier = new();
     private readonly YtDlpRunner _runner;
 
     public YtDlpRunnerTests()
     {
         _options = new() { CookiesPath = Path.Combine(_directory.FullName, "cookies.txt"), MaxConcurrentProcesses = 4 };
-        var provider = new YtDlpCookieProvider(Options.Create(_options), _clock,
+        var provider = new YtDlpCookieProvider(Options.Create(_options), _clock, _notifier,
             NullLogger<YtDlpCookieProvider>.Instance);
         _runner = new(provider, _process, Options.Create(_options), NullLogger<YtDlpRunner>.Instance);
         Replace(First);
@@ -239,6 +240,29 @@ public sealed class YtDlpRunnerTests : IDisposable
     }
 
     [Fact]
+    public async Task ExpiredCookiesNotifyFeedbackChannelOnceUntilReplaced()
+    {
+        Replace(Header + ".youtube.com	TRUE	/	TRUE	1	SID	expired");
+        await RunAsync();
+        await RunAsync();
+        Assert.Equal(1, _notifier.ExpiredCount);
+
+        Replace(Fresh);
+        await RunAsync();
+        Replace(Header + ".youtube.com	TRUE	/	TRUE	1	SID	expired");
+        await RunAsync();
+        Assert.Equal(2, _notifier.ExpiredCount);
+    }
+
+    [Fact]
+    public async Task MalformedCookiesDoNotNotifyFeedbackChannel()
+    {
+        Replace(Header + "invalid");
+        await RunAsync();
+        Assert.Equal(0, _notifier.ExpiredCount);
+    }
+
+    [Fact]
     public async Task ConcurrentProcessesAreLimitedByConfiguration()
     {
         var options = new YtDlpOptions
@@ -246,7 +270,7 @@ public sealed class YtDlpRunnerTests : IDisposable
             CookiesPath = _options.CookiesPath,
             MaxConcurrentProcesses = 1
         };
-        var provider = new YtDlpCookieProvider(Options.Create(options), _clock,
+        var provider = new YtDlpCookieProvider(Options.Create(options), _clock, _notifier,
             NullLogger<YtDlpCookieProvider>.Instance);
         var process = new FakeProcess();
         var runner = new YtDlpRunner(provider, process, Options.Create(options),
@@ -298,6 +322,18 @@ public sealed class YtDlpRunnerTests : IDisposable
     {
         public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
         public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private sealed class Notifier : IYtDlpCookieNotifier
+    {
+        public int ExpiredCount { get; private set; }
+
+        public Task NotifyExpiredAsync(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ExpiredCount++;
+            return Task.CompletedTask;
+        }
     }
 
     private record Call(string[] Args, string? Path, string? Cookies, string? AudioPath);
